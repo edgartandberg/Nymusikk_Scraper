@@ -1,0 +1,57 @@
+# .github/workflows/weekly-urort-scrape.yml
+#
+# Runs urort_scraper.py once a week and writes results into a Google Sheet.
+#
+# SETUP:
+#   1. Create a new (can be private) GitHub repo.
+#   2. Put urort_scraper.py in the repo root.
+#   3. Put this file at .github/workflows/weekly-urort-scrape.yml
+#      (the path matters -- GitHub only looks for workflows there).
+#   4. In the repo: Settings -> Secrets and variables -> Actions ->
+#      "New repository secret", and add each of these:
+#        SPOTIFY_CLIENT_ID
+#        SPOTIFY_CLIENT_SECRET
+#        GOOGLE_SERVICE_ACCOUNT_JSON   (paste the entire downloaded JSON key file content)
+#        GSHEET_ID                    (the ID from your Google Sheet's URL)
+#   5. Commit and push. It'll run automatically on the schedule below,
+#      and you can also trigger it manually any time from the repo's
+#      "Actions" tab ("Run workflow" button) to test it.
+
+name: Weekly Urørt scrape
+
+on:
+  schedule:
+    # Every Monday at 06:00 UTC. Adjust as you like -- cron is UTC, not local time.
+    - cron: "0 6 * * 1"
+  workflow_dispatch: {}   # lets you trigger it manually from the Actions tab
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4 gspread google-auth
+
+      - name: Run scraper
+        env:
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
+          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GSHEET_ID: ${{ secrets.GSHEET_ID }}
+        run: |
+          python urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich
+
+      - name: Upload CSV as a backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: urort-csv
+          path: urort_latest.csv
+          retention-days: 90
