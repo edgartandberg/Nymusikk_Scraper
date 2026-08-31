@@ -106,9 +106,9 @@ PAGE_SIZE = 20
 SLEEP_BETWEEN_PAGES = 1.0     # seconds, be polite to urort.p3.no
 SLEEP_BETWEEN_HEAD_REQUESTS = 0.3
 SLEEP_BETWEEN_ARTIST_PAGES = 0.5
-SLEEP_BETWEEN_SPOTIFY_SCRAPER_REQUESTS = 1.0  # the public hosted version caps at 25/15min;
-                                               # even self-hosted, be gentle -- it's driving a real
-                                               # browser against Spotify's own pages each time
+SLEEP_BETWEEN_SPOTIFY_SCRAPER_REQUESTS = 40.0  # the app enforces 25 requests/15min even self-hosted
+                                                # (confirmed via CI logs -- we hit 429s at ~1s spacing);
+                                                # 900s / 25 = 36s minimum, 40s gives a small safety margin
 MAX_CONSECUTIVE_OLD_TRACKS = 10  # safety margin before we conclude "past the year"
 MAX_PAGES_DEFAULT = 20  # hard ceiling -- guarantees the script terminates no matter what.
                          # Kept small by default for quick test runs; pass --max-pages 2000
@@ -218,39 +218,68 @@ def fetch_artist_socials(artist_url: str) -> dict:
     return result
 
 
-def get_monthly_listeners(spotify_artist_id: str, spotify_scraper_url: str) -> Optional[int]:
+DEBUG_LOG_PATH = "spotify_debug.jsonl"
+
+
+def get_monthly_listeners(spotify_artist_id: str, spotify_scraper_url: str, max_retries: int = 3) -> Optional[int]:
     """Query a self-hosted crispyaus/spotify-scraper-api instance for an
     artist's monthly listeners. Returns None on any failure (missing data,
     timeout, scraper down, etc.) rather than raising -- a single artist's
-    number not being available shouldn't kill the whole run."""
+    number not being available shouldn't kill the whole run.
+
+    The app enforces its documented 25-requests-per-15-minutes limit even
+    when self-hosted, so a 429 here means we're temporarily rate-limited --
+    back off and retry rather than giving up on this artist immediately."""
     url = f"{spotify_scraper_url.rstrip('/')}/api/artist/{spotify_artist_id}/monthly_listeners"
-    try:
-        resp = requests.get(url, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
 
-        # Exact response shape isn't confirmed from the README alone -- try
-        # a couple of plausible flat keys, then look one level deeper if a
-        # matched key turns out to hold a nested object instead of a number.
-        candidates = [data] if isinstance(data, dict) else []
-        for level in range(2):  # top level, then one level of nesting
-            for container in list(candidates):
-                for key in ("monthly_listeners", "monthlyListeners", "listeners", "value", "count", "amount"):
-                    if key in container:
-                        val = container[key]
-                        if isinstance(val, (int, float, str)):
-                            try:
-                                return int(val)
-                            except (TypeError, ValueError):
-                                pass
-                        elif isinstance(val, dict):
-                            candidates.append(val)
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.get(url, timeout=30)
+            if resp.status_code == 429:
+                retry_after = resp.headers.get("Retry-After")
+                wait_seconds = int(retry_after) if retry_after and retry_after.isdigit() else 60
+                if attempt < max_retries:
+                    print(f"  [rate-limited] {spotify_artist_id}: waiting {wait_seconds}s before retry "
+                          f"(attempt {attempt + 1}/{max_retries})")
+                    time.sleep(wait_seconds)
+                    continue
+                else:
+                    print(f"  [warn] Still rate-limited for {spotify_artist_id} after {max_retries} retries, giving up on this one")
+                    return None
+            resp.raise_for_status()
+            data = resp.json()
 
-        print(f"  [warn] Unrecognized response shape for {spotify_artist_id}, raw JSON: {data}")
-        return None
-    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
-        print(f"  [warn] Could not get monthly listeners for {spotify_artist_id}: {e}")
-        return None
+            # Exact response shape isn't confirmed from the README alone -- try
+            # a couple of plausible flat keys, then look one level deeper if a
+            # matched key turns out to hold a nested object instead of a number.
+            candidates = [data] if isinstance(data, dict) else []
+            for level in range(2):  # top level, then one level of nesting
+                for container in list(candidates):
+                    for key in ("monthly_listeners", "monthlyListeners", "listeners", "value", "count", "amount"):
+                        if key in container:
+                            val = container[key]
+                            if isinstance(val, (int, float, str)):
+                                try:
+                                    return int(val)
+                                except (TypeError, ValueError):
+                                    pass
+                            elif isinstance(val, dict):
+                                candidates.append(val)
+
+            # Didn't recognize the shape. GitHub Actions' console log redaction can
+            # mask numeric values that happen to coincide with parts of other
+            # secrets (e.g. fields inside GOOGLE_SERVICE_ACCOUNT_JSON), so don't
+            # print this -- write it to a file instead, which isn't subject to
+            # that redaction, and can be downloaded as a workflow artifact.
+            with open(DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"spotify_artist_id": spotify_artist_id, "raw_response": data}) + "\n")
+            print(f"  [warn] Unrecognized response shape for {spotify_artist_id} -- logged to {DEBUG_LOG_PATH}")
+            return None
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            print(f"  [warn] Could not get monthly listeners for {spotify_artist_id}: {e}")
+            return None
+
+    return None
 
 
 def enrich_with_socials(rows: list[dict], spotify_scraper_url: Optional[str] = None):
@@ -275,7 +304,12 @@ def enrich_with_socials(rows: list[dict], spotify_scraper_url: Optional[str] = N
             if s["spotify_artist_id"]
         })
         if spotify_ids:
-            print(f"Fetching monthly listeners for {len(spotify_ids)} artists via {spotify_scraper_url}...")
+            # The app's documented limit is 25 requests / 15 minutes, even
+            # self-hosted. Spacing requests 40s apart keeps us just under
+            # that (900s / 25 = 36s minimum -- 40s gives a small safety
+            # margin) so we ideally never hit a 429 in the first place.
+            print(f"Fetching monthly listeners for {len(spotify_ids)} artists via {spotify_scraper_url} "
+                  f"(rate-limited to ~25/15min, so this will take a while for large batches)...")
             for i, spotify_id in enumerate(spotify_ids, 1):
                 listeners_by_spotify_id[spotify_id] = get_monthly_listeners(spotify_id, spotify_scraper_url)
                 if i % 10 == 0:
