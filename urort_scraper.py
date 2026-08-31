@@ -42,6 +42,42 @@ it's against their Terms of Service to scrape at scale, and Spotify data
 was dropped from this script by request. We only capture the Instagram
 *link* here, not follower counts.
 
+GROWTH TRACKING & SUBMISSION VOLUME
+-------------------------------------
+Two Google Sheet tabs are maintained ACROSS runs (appended to, never
+cleared) so trends become visible over time:
+
+  - "ListenerHistory": one row per artist per run (date, artist, spotify
+    id, monthly listeners). Used to compute week-over-week change --
+    the main output's "spotify_listeners_change" column is the delta
+    between this run's count and the most recent PRIOR entry for that
+    artist in this tab.
+  - "SubmissionCounts": one row per run (date, track count). Chart this
+    tab's data in Sheets to see which months/weeks get the most
+    submissions across a year.
+
+YOUTUBE ENRICHMENT
+--------------------
+Uses the official YouTube Data API v3 (a real sanctioned API, unlike
+the Spotify scraper) to find each artist's channel and subscriber
+count. Needs a free API key:
+
+  1. In the same (or a new) Google Cloud project, go to APIs & Services
+     -> Library -> enable "YouTube Data API v3".
+  2. APIs & Services -> Credentials -> Create Credentials -> API key.
+     Copy it.
+  3. Pass via --youtube-api-key or the YOUTUBE_API_KEY env var.
+
+QUOTA WARNING: a channel *search* costs 100 of your 10,000 daily quota
+units -- only ~100 searches/day by default. With ~150 artists/week this
+can exceed the daily quota on a full run. Two mitigations:
+  - This script caches artist-name -> channel-ID lookups in a
+    "YoutubeChannelCache" Sheet tab, so an artist is only ever searched
+    for once across all runs, not once per run.
+  - For headroom beyond that, request a (free) quota increase from
+    Google Cloud Console -> APIs & Services -> YouTube Data API v3 ->
+    Quotas.
+
 GOOGLE SHEETS OUTPUT
 ---------------------
 Instead of (or alongside) the CSV, the script can write results directly
@@ -74,9 +110,15 @@ USAGE
     # Same, plus Instagram links per artist:
     python urort_scraper.py --year 2026 --out urort_2026.csv --enrich
 
-    # Same, also writing straight into a Google Sheet:
+    # Same, also writing straight into a Google Sheet, with growth
+    # tracking and submission-volume history:
     python urort_scraper.py --year 2026 --out urort_2026.csv \\
         --enrich --gsheet-id 1AbCdEfGhIjKlmNoPQRstuVWXyz
+
+    # Add YouTube subscriber counts too:
+    python urort_scraper.py --year 2026 --out urort_2026.csv \\
+        --enrich --gsheet-id 1AbCdEfGhIjKlmNoPQRstuVWXyz \\
+        --youtube-api-key YOUR_KEY
 
     # Sanity-check the Last-Modified approach against known older tracks:
     python urort_scraper.py --spotcheck
@@ -94,7 +136,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from typing import Optional
 
 import requests
@@ -325,8 +367,217 @@ def enrich_with_socials(rows: list[dict], spotify_scraper_url: Optional[str] = N
             r["spotify_monthly_listeners"] = listeners_by_spotify_id.get(spotify_id) if spotify_id else None
 
 
-def write_to_google_sheet(rows: list[dict], fieldnames: list[str], sheet_id: str, worksheet_name: str,
-                           service_account_json: str):
+def search_youtube_channel(artist_name: str, api_key: str) -> Optional[dict]:
+    """Search YouTube for a channel matching the artist name. Costs 100
+    quota units per call -- callers should cache results to avoid
+    repeating this for the same artist across runs."""
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/search",
+            params={
+                "part": "snippet",
+                "q": artist_name,
+                "type": "channel",
+                "maxResults": 1,
+                "key": api_key,
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        if not items:
+            return None
+        channel_id = items[0]["snippet"]["channelId"]
+        return {"channel_id": channel_id, "channel_url": f"https://www.youtube.com/channel/{channel_id}"}
+    except (requests.RequestException, ValueError, KeyError, IndexError) as e:
+        print(f"  [warn] YouTube search failed for '{artist_name}': {e}")
+        return None
+
+
+def get_youtube_stats(channel_ids: list[str], api_key: str) -> dict:
+    """Batch-fetch subscriber counts for up to 50 channel IDs at a time.
+    Costs only 1 quota unit per call (not per channel), so batching here
+    is cheap and worth doing."""
+    stats_by_channel_id = {}
+    for i in range(0, len(channel_ids), 50):
+        batch = channel_ids[i:i + 50]
+        try:
+            resp = requests.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "statistics", "id": ",".join(batch), "key": api_key},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            for item in resp.json().get("items", []):
+                subs = item.get("statistics", {}).get("subscriberCount")
+                stats_by_channel_id[item["id"]] = int(subs) if subs is not None else None
+        except (requests.RequestException, ValueError, KeyError) as e:
+            print(f"  [warn] YouTube channel stats lookup failed for a batch: {e}")
+        time.sleep(0.2)
+    return stats_by_channel_id
+
+
+def load_youtube_channel_cache(sheet_id: Optional[str], service_account_json: Optional[str]) -> dict:
+    """Reads artist_name -> {channel_id, channel_url} from the
+    'YoutubeChannelCache' Sheet tab, so we never search for the same
+    artist twice across runs. Returns {} if the tab doesn't exist yet or
+    Sheets isn't configured."""
+    if not sheet_id or not service_account_json:
+        return {}
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        creds = Credentials.from_service_account_info(
+            json.loads(service_account_json), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        client = gspread.authorize(creds)
+        spreadsheet = client.open_by_key(sheet_id)
+        worksheet = spreadsheet.worksheet("YoutubeChannelCache")
+        rows = worksheet.get_all_values()
+        cache = {}
+        for row in rows[1:]:  # skip header
+            if len(row) >= 3 and row[0]:
+                cache[row[0]] = {"channel_id": row[1], "channel_url": row[2]}
+        return cache
+    except Exception as e:
+        print(f"  [info] No existing YoutubeChannelCache found (or couldn't read it): {e}")
+        return {}
+
+
+def save_youtube_channel_cache(sheet_id: str, service_account_json: str, cache: dict):
+    """Overwrites the 'YoutubeChannelCache' tab with the full current cache."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+    creds = Credentials.from_service_account_info(
+        json.loads(service_account_json), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    client = gspread.authorize(creds)
+    spreadsheet = client.open_by_key(sheet_id)
+    try:
+        worksheet = spreadsheet.worksheet("YoutubeChannelCache")
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title="YoutubeChannelCache", rows=1000, cols=3)
+    table = [["artist_name", "channel_id", "channel_url"]]
+    for artist_name, info in sorted(cache.items()):
+        table.append([artist_name, info.get("channel_id") or "", info.get("channel_url") or ""])
+    worksheet.clear()
+    worksheet.update(table)
+
+
+def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Optional[str],
+                         service_account_json: Optional[str]):
+    """Adds youtube_channel_url and youtube_subscribers to each row in
+    place. Uses a persisted cache (see load/save_youtube_channel_cache)
+    so each artist is only ever searched for once, ever -- subsequent
+    runs reuse the cached channel ID and only pay the cheap stats-lookup
+    cost."""
+    cache = load_youtube_channel_cache(sheet_id, service_account_json)
+    unique_artists = sorted({r["artist"] for r in rows})
+    print(f"\nLooking up YouTube channels for {len(unique_artists)} unique artists "
+          f"({sum(1 for a in unique_artists if a in cache)} already cached)...")
+
+    new_lookups = 0
+    for artist in unique_artists:
+        if artist not in cache:
+            result = search_youtube_channel(artist, youtube_api_key)
+            cache[artist] = result if result else {"channel_id": None, "channel_url": None}
+            new_lookups += 1
+            time.sleep(0.3)
+
+    if new_lookups and sheet_id and service_account_json:
+        try:
+            save_youtube_channel_cache(sheet_id, service_account_json, cache)
+        except Exception as e:
+            print(f"  [warn] Could not save YoutubeChannelCache: {e}")
+
+    channel_ids = sorted({v["channel_id"] for v in cache.values() if v.get("channel_id")})
+    subs_by_channel_id = get_youtube_stats(channel_ids, youtube_api_key) if channel_ids else {}
+
+    for r in rows:
+        info = cache.get(r["artist"], {})
+        r["youtube_channel_url"] = info.get("channel_url")
+        channel_id = info.get("channel_id")
+        r["youtube_subscribers"] = subs_by_channel_id.get(channel_id) if channel_id else None
+
+
+def load_listener_history(sheet_id: str, service_account_json: str) -> dict:
+    """Reads the 'ListenerHistory' tab and returns the MOST RECENT prior
+    monthly_listeners value per spotify_artist_id (i.e. the last entry
+    before today), for computing week-over-week change."""
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        creds = Credentials.from_service_account_info(
+            json.loads(service_account_json), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+        client = gspread.authorize(creds)
+        spreadsheet = client.open_by_key(sheet_id)
+        worksheet = spreadsheet.worksheet("ListenerHistory")
+        rows = worksheet.get_all_values()
+        latest_by_artist = {}
+        for row in rows[1:]:  # skip header: date, spotify_artist_id, artist, monthly_listeners
+            if len(row) >= 4 and row[1] and row[3]:
+                # later rows overwrite earlier ones, so this naturally ends up as "most recent"
+                try:
+                    latest_by_artist[row[1]] = int(row[3])
+                except ValueError:
+                    pass
+        return latest_by_artist
+    except Exception as e:
+        print(f"  [info] No existing ListenerHistory found (or couldn't read it): {e}")
+        return {}
+
+
+def append_listener_history(rows: list[dict], sheet_id: str, service_account_json: str):
+    """Appends today's per-artist monthly_listeners snapshot to the
+    'ListenerHistory' tab (one row per unique artist with a Spotify ID,
+    not one per track)."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+    creds = Credentials.from_service_account_info(
+        json.loads(service_account_json), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    client = gspread.authorize(creds)
+    spreadsheet = client.open_by_key(sheet_id)
+    try:
+        worksheet = spreadsheet.worksheet("ListenerHistory")
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title="ListenerHistory", rows=1000, cols=4)
+        worksheet.append_row(["date", "spotify_artist_id", "artist", "monthly_listeners"])
+
+    seen_artist_ids = set()
+    today = date.today().isoformat()
+    new_rows = []
+    for r in rows:
+        spotify_id = None
+        if r.get("spotify_url"):
+            match = SPOTIFY_ARTIST_URL_RE.search(r["spotify_url"])
+            spotify_id = match.group(1) if match else None
+        if spotify_id and spotify_id not in seen_artist_ids and r.get("spotify_monthly_listeners") is not None:
+            seen_artist_ids.add(spotify_id)
+            new_rows.append([today, spotify_id, r["artist"], r["spotify_monthly_listeners"]])
+
+    if new_rows:
+        worksheet.append_rows(new_rows)
+        print(f"Appended {len(new_rows)} rows to ListenerHistory")
+
+
+def append_submission_count(track_count: int, sheet_id: str, service_account_json: str):
+    """Appends one row (date, track_count) to the 'SubmissionCounts' tab
+    each run, so you can chart submission volume over time to spot
+    seasonality."""
+    import gspread
+    from google.oauth2.service_account import Credentials
+    creds = Credentials.from_service_account_info(
+        json.loads(service_account_json), scopes=["https://www.googleapis.com/auth/spreadsheets"])
+    client = gspread.authorize(creds)
+    spreadsheet = client.open_by_key(sheet_id)
+    try:
+        worksheet = spreadsheet.worksheet("SubmissionCounts")
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(title="SubmissionCounts", rows=1000, cols=2)
+        worksheet.append_row(["date", "track_count"])
+    worksheet.append_row([date.today().isoformat(), track_count])
+    print(f"Appended today's submission count ({track_count}) to SubmissionCounts")
+
+
+
     """Overwrites the given worksheet with the current rows. Requires the
     `gspread` and `google-auth` packages, and a service account JSON key
     (see the module docstring for setup steps)."""
@@ -359,7 +610,8 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
                  gsheet_id: Optional[str] = None, gsheet_worksheet: str = "Sheet1",
                  google_service_account_json: Optional[str] = None,
                  max_pages: int = MAX_PAGES_DEFAULT,
-                 spotify_scraper_url: Optional[str] = None):
+                 spotify_scraper_url: Optional[str] = None,
+                 youtube_api_key: Optional[str] = None):
     print(f"Scraping urort.p3.no for tracks submitted in {target_year}...")
     rows = []
     seen_track_ids = set()  # safety net against duplicate/overlapping pages, regardless of pagination quirks
@@ -439,13 +691,30 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
 
     if enrich:
         enrich_with_socials(rows, spotify_scraper_url=spotify_scraper_url)
+        if youtube_api_key:
+            enrich_with_youtube(rows, youtube_api_key, gsheet_id, google_service_account_json)
+
+        # Growth tracking: compute week-over-week change against ListenerHistory
+        # BEFORE appending today's snapshot (otherwise we'd be diffing against ourselves).
+        if spotify_scraper_url and gsheet_id and google_service_account_json:
+            previous_by_artist_id = load_listener_history(gsheet_id, google_service_account_json)
+            for r in rows:
+                spotify_id = None
+                if r.get("spotify_url"):
+                    match = SPOTIFY_ARTIST_URL_RE.search(r["spotify_url"])
+                    spotify_id = match.group(1) if match else None
+                current = r.get("spotify_monthly_listeners")
+                previous = previous_by_artist_id.get(spotify_id) if spotify_id else None
+                r["spotify_listeners_change"] = (current - previous) if (current is not None and previous is not None) else None
 
     # Write CSV
     fieldnames = ["track_id", "artist", "title", "track_url", "artist_url", "submitted_at", "track_audio_url"]
     if enrich:
         fieldnames += ["instagram_url"]
         if spotify_scraper_url:
-            fieldnames += ["spotify_url", "spotify_monthly_listeners"]
+            fieldnames += ["spotify_url", "spotify_monthly_listeners", "spotify_listeners_change"]
+        if youtube_api_key:
+            fieldnames += ["youtube_channel_url", "youtube_subscribers"]
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
@@ -459,6 +728,9 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
                   "(set GOOGLE_SERVICE_ACCOUNT_JSON).")
         else:
             write_to_google_sheet(rows, fieldnames, gsheet_id, gsheet_worksheet, google_service_account_json)
+            append_submission_count(len(rows), gsheet_id, google_service_account_json)
+            if spotify_scraper_url:
+                append_listener_history(rows, gsheet_id, google_service_account_json)
 
 
 def main():
@@ -481,6 +753,10 @@ def main():
                          help="Google Sheet ID to write results into (from the sheet's URL). Also writes the CSV as usual.")
     parser.add_argument("--gsheet-worksheet", type=str, default=os.environ.get("GSHEET_WORKSHEET", "Sheet1"),
                          help="Worksheet/tab name within the sheet (default: Sheet1)")
+    parser.add_argument("--youtube-api-key", type=str, default=os.environ.get("YOUTUBE_API_KEY"),
+                         help="YouTube Data API v3 key -- if given (with --enrich), also fetches each "
+                              "artist's YouTube channel and subscriber count. Requires --gsheet-id to be "
+                              "set too, so channel lookups can be cached across runs.")
     parser.add_argument("--max-pages", type=int, default=MAX_PAGES_DEFAULT,
                          help=f"Hard cap on pages to fetch, guarantees the script terminates "
                               f"(default: {MAX_PAGES_DEFAULT}, good for a quick test run -- "
@@ -499,6 +775,7 @@ def main():
         google_service_account_json=os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"),
         max_pages=args.max_pages,
         spotify_scraper_url=args.spotify_scraper_url,
+        youtube_api_key=args.youtube_api_key,
     )
 
 
