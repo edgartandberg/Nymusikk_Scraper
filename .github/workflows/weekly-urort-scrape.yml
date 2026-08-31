@@ -61,11 +61,51 @@ jobs:
           # (Puppeteer's default npm install bundles its own Chromium automatically --
           # confirmed via CI logs that the server starts fine without an explicit
           # browser-install step, so that step has been dropped.)
-          echo "===== puppeteer.js ====="
+
+          # PATCH: the upstream puppeteer.js targets a Spotify-generated CSS class
+          # name (".Ydwa1P5GkCggtLlSvphs") that Spotify regenerates on every frontend
+          # deploy -- confirmed via CI logs that this selector now matches nothing,
+          # causing every request to crash internally and silently return {}.
+          # Fix: search the page's visible text for the "<number> monthly listeners"
+          # pattern instead of a specific CSS class, and pin the browser to English
+          # so the wording doesn't shift depending on the CI runner's geolocated IP.
+          cat > puppeteer.js << 'PUPPETEER_PATCH_EOF'
+          const puppeteer = require('puppeteer')
+          async function getMonthlyListeners(UUID) {
+          	try {
+          		const URL = 'https://open.spotify.com/artist/'+UUID
+          		const browser = await puppeteer.launch({
+          		   headless: true,
+             		   args: ['--no-sandbox']
+          		});
+          		const page = await browser.newPage()
+          		await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' })
+          		await page.goto(URL, {
+                      waitUntil: "networkidle0",
+                  })
+                  // Search visible text for "<number> monthly listeners" instead of a
+                  // hashed CSS class, which Spotify regenerates on every deploy.
+                  const bodyText = await page.evaluate(() => document.body.innerText)
+                  const match = bodyText.match(/([\d.,\s]+)\s*monthly listeners/i)
+                  let amount = null
+                  if (match) {
+                      amount = parseInt(match[1].replace(/\D/g, ''), 10)
+                  }
+                  await browser.close()
+                  return amount
+          	} catch (error) {
+          		console.error(error)
+          		return error;
+          	}
+          }
+          module.exports = {
+          	getMonthlyListeners
+          }
+          PUPPETEER_PATCH_EOF
+
+          echo "===== patched puppeteer.js ====="
           cat puppeteer.js
-          echo "===== index.js ====="
-          cat index.js
-          echo "===== end of source dump ====="
+          echo "===== end of patched source ====="
           # Confirmed via CI logs: this app listens on 3045 regardless of PORT env var.
           nohup node index.js > ../spotify-scraper.log 2>&1 &
           echo "Started spotify-scraper-api in the background (PID $!)"
