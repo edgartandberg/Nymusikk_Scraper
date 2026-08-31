@@ -106,11 +106,15 @@ PAGE_SIZE = 20
 SLEEP_BETWEEN_PAGES = 1.0     # seconds, be polite to urort.p3.no
 SLEEP_BETWEEN_HEAD_REQUESTS = 0.3
 SLEEP_BETWEEN_ARTIST_PAGES = 0.5
+SLEEP_BETWEEN_SPOTIFY_SCRAPER_REQUESTS = 1.0  # the public hosted version caps at 25/15min;
+                                               # even self-hosted, be gentle -- it's driving a real
+                                               # browser against Spotify's own pages each time
 MAX_CONSECUTIVE_OLD_TRACKS = 10  # safety margin before we conclude "past the year"
 MAX_PAGES_DEFAULT = 20  # hard ceiling -- guarantees the script terminates no matter what.
                          # Kept small by default for quick test runs; pass --max-pages 2000
                          # (or higher) for a real full-year scrape.
 USER_AGENT = "urort-scraper/1.0 (festival research project; contact via urort@nrk.no if concerned)"
+SPOTIFY_ARTIST_URL_RE = re.compile(r"open\.spotify\.com/artist/([A-Za-z0-9]+)")
 
 session = requests.Session()
 session.headers.update({"User-Agent": USER_AGENT})
@@ -191,9 +195,9 @@ def spotcheck():
 
 
 def fetch_artist_socials(artist_url: str) -> dict:
-    """Scrape an artist's urort.p3.no page for their linked Instagram URL
-    (optional -- not every artist fills this in)."""
-    result = {"instagram_url": None}
+    """Scrape an artist's urort.p3.no page for their linked Instagram URL and
+    Spotify artist ID (both optional -- not every artist fills these in)."""
+    result = {"instagram_url": None, "spotify_artist_id": None, "spotify_url": None}
     try:
         resp = session.get(artist_url, timeout=15)
         resp.raise_for_status()
@@ -206,15 +210,43 @@ def fetch_artist_socials(artist_url: str) -> dict:
         href = a["href"]
         if "instagram.com" in href and result["instagram_url"] is None:
             result["instagram_url"] = href
-            break
+        elif "open.spotify.com/artist/" in href and result["spotify_artist_id"] is None:
+            match = SPOTIFY_ARTIST_URL_RE.search(href)
+            if match:
+                result["spotify_artist_id"] = match.group(1)
+                result["spotify_url"] = href
     return result
 
 
-def enrich_with_socials(rows: list[dict]):
-    """Adds instagram_url to each row in place. Fetches each unique
-    artist's page only once, no matter how many tracks they have in `rows`."""
+def get_monthly_listeners(spotify_artist_id: str, spotify_scraper_url: str) -> Optional[int]:
+    """Query a self-hosted crispyaus/spotify-scraper-api instance for an
+    artist's monthly listeners. Returns None on any failure (missing data,
+    timeout, scraper down, etc.) rather than raising -- a single artist's
+    number not being available shouldn't kill the whole run."""
+    url = f"{spotify_scraper_url.rstrip('/')}/api/artist/{spotify_artist_id}/monthly_listeners"
+    try:
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        data = resp.json()
+        # Exact response shape isn't confirmed from the README alone --
+        # try a couple of plausible keys before giving up.
+        for key in ("monthly_listeners", "monthlyListeners", "listeners", "value"):
+            if key in data:
+                return int(data[key])
+        print(f"  [warn] Unexpected response shape for {spotify_artist_id}: {data}")
+        return None
+    except (requests.RequestException, ValueError, KeyError) as e:
+        print(f"  [warn] Could not get monthly listeners for {spotify_artist_id}: {e}")
+        return None
+
+
+def enrich_with_socials(rows: list[dict], spotify_scraper_url: Optional[str] = None):
+    """Adds instagram_url (and, if spotify_scraper_url is given,
+    spotify_url + monthly_listeners) to each row in place. Fetches each
+    unique artist's page/lookup only once, no matter how many tracks they
+    have in `rows`."""
     unique_artist_urls = sorted({r["artist_url"] for r in rows})
-    print(f"\nFetching Instagram links for {len(unique_artist_urls)} unique artists...")
+    print(f"\nFetching social links for {len(unique_artist_urls)} unique artists...")
 
     socials_by_artist_url = {}
     for i, artist_url in enumerate(unique_artist_urls, 1):
@@ -223,9 +255,27 @@ def enrich_with_socials(rows: list[dict]):
             print(f"  {i}/{len(unique_artist_urls)} artists processed")
         time.sleep(SLEEP_BETWEEN_ARTIST_PAGES)
 
+    listeners_by_spotify_id = {}
+    if spotify_scraper_url:
+        spotify_ids = sorted({
+            s["spotify_artist_id"] for s in socials_by_artist_url.values()
+            if s["spotify_artist_id"]
+        })
+        if spotify_ids:
+            print(f"Fetching monthly listeners for {len(spotify_ids)} artists via {spotify_scraper_url}...")
+            for i, spotify_id in enumerate(spotify_ids, 1):
+                listeners_by_spotify_id[spotify_id] = get_monthly_listeners(spotify_id, spotify_scraper_url)
+                if i % 10 == 0:
+                    print(f"  {i}/{len(spotify_ids)} artists checked")
+                time.sleep(SLEEP_BETWEEN_SPOTIFY_SCRAPER_REQUESTS)
+
     for r in rows:
         socials = socials_by_artist_url.get(r["artist_url"], {})
         r["instagram_url"] = socials.get("instagram_url")
+        if spotify_scraper_url:
+            r["spotify_url"] = socials.get("spotify_url")
+            spotify_id = socials.get("spotify_artist_id")
+            r["spotify_monthly_listeners"] = listeners_by_spotify_id.get(spotify_id) if spotify_id else None
 
 
 def write_to_google_sheet(rows: list[dict], fieldnames: list[str], sheet_id: str, worksheet_name: str,
@@ -261,7 +311,8 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
                  enrich: bool = False,
                  gsheet_id: Optional[str] = None, gsheet_worksheet: str = "Sheet1",
                  google_service_account_json: Optional[str] = None,
-                 max_pages: int = MAX_PAGES_DEFAULT):
+                 max_pages: int = MAX_PAGES_DEFAULT,
+                 spotify_scraper_url: Optional[str] = None):
     print(f"Scraping urort.p3.no for tracks submitted in {target_year}...")
     rows = []
     seen_track_ids = set()  # safety net against duplicate/overlapping pages, regardless of pagination quirks
@@ -340,12 +391,14 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
         time.sleep(SLEEP_BETWEEN_PAGES)
 
     if enrich:
-        enrich_with_socials(rows)
+        enrich_with_socials(rows, spotify_scraper_url=spotify_scraper_url)
 
     # Write CSV
     fieldnames = ["track_id", "artist", "title", "track_url", "artist_url", "submitted_at", "track_audio_url"]
     if enrich:
         fieldnames += ["instagram_url"]
+        if spotify_scraper_url:
+            fieldnames += ["spotify_url", "spotify_monthly_listeners"]
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
@@ -372,6 +425,11 @@ def main():
                          help="Sanity-check the Last-Modified approach against known-old tracks, then exit")
     parser.add_argument("--enrich", action="store_true",
                          help="Also scrape each artist's Instagram link")
+    parser.add_argument("--spotify-scraper-url", type=str, default=os.environ.get("SPOTIFY_SCRAPER_URL"),
+                         help="Base URL of a running crispyaus/spotify-scraper-api instance "
+                              "(e.g. http://localhost:3000) -- if given (with --enrich), also fetches "
+                              "each artist's Spotify monthly listeners. Requires the scraper to be "
+                              "running separately (see the workflow file for a self-hosted CI setup).")
     parser.add_argument("--gsheet-id", type=str, default=os.environ.get("GSHEET_ID"),
                          help="Google Sheet ID to write results into (from the sheet's URL). Also writes the CSV as usual.")
     parser.add_argument("--gsheet-worksheet", type=str, default=os.environ.get("GSHEET_WORKSHEET", "Sheet1"),
@@ -393,6 +451,7 @@ def main():
         gsheet_worksheet=args.gsheet_worksheet,
         google_service_account_json=os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"),
         max_pages=args.max_pages,
+        spotify_scraper_url=args.spotify_scraper_url,
     )
 
 
