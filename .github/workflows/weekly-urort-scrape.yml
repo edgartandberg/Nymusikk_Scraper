@@ -61,6 +61,11 @@ jobs:
           # (Puppeteer's default npm install bundles its own Chromium automatically --
           # confirmed via CI logs that the server starts fine without an explicit
           # browser-install step, so that step has been dropped.)
+          echo "===== puppeteer.js ====="
+          cat puppeteer.js
+          echo "===== index.js ====="
+          cat index.js
+          echo "===== end of source dump ====="
           # Confirmed via CI logs: this app listens on 3045 regardless of PORT env var.
           nohup node index.js > ../spotify-scraper.log 2>&1 &
           echo "Started spotify-scraper-api in the background (PID $!)"
