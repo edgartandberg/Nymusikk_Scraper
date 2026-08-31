@@ -9,8 +9,6 @@
 #      (the path matters -- GitHub only looks for workflows there).
 #   4. In the repo: Settings -> Secrets and variables -> Actions ->
 #      "New repository secret", and add each of these:
-#        SPOTIFY_CLIENT_ID
-#        SPOTIFY_CLIENT_SECRET
 #        GOOGLE_SERVICE_ACCOUNT_JSON   (paste the entire downloaded JSON key file content)
 #        GSHEET_ID                    (the ID from your Google Sheet's URL)
 #   5. Commit and push. It'll run automatically on the schedule below,
@@ -42,12 +40,11 @@ jobs:
 
       - name: Run scraper
         env:
-          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID }}
-          SPOTIFY_CLIENT_SECRET: ${{ secrets.SPOTIFY_CLIENT_SECRET }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          PYTHONUNBUFFERED: "1"
         run: |
-          python urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich
+          python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich --max-pages 20
 
       - name: Upload CSV as a backup artifact
         uses: actions/upload-artifact@v4
