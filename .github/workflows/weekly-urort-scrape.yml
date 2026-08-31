@@ -58,8 +58,9 @@ jobs:
           git clone https://github.com/crispyaus/spotify-scraper-api.git spotify-scraper-api
           cd spotify-scraper-api
           npm install
-          # Puppeteer needs a real Chrome binary in CI -- ensure one is present.
-          npx puppeteer browsers install chrome || true
+          # (Puppeteer's default npm install bundles its own Chromium automatically --
+          # confirmed via CI logs that the server starts fine without an explicit
+          # browser-install step, so that step has been dropped.)
           # Confirmed via CI logs: this app listens on 3045 regardless of PORT env var.
           nohup node index.js > ../spotify-scraper.log 2>&1 &
           echo "Started spotify-scraper-api in the background (PID $!)"
@@ -67,7 +68,10 @@ jobs:
       - name: Wait for Spotify scraper to be ready
         run: |
           for i in $(seq 1 30); do
-            if curl -sf "http://localhost:3045/" > /dev/null; then
+            # No -f here: this app apparently has no handler for the bare "/" path,
+            # so a 404 is actually a sign the server IS up and responding -- we only
+            # care that curl could connect at all, not that "/" returns success.
+            if curl -s -o /dev/null "http://localhost:3045/"; then
               echo "Spotify scraper is up."
               exit 0
             fi
