@@ -134,7 +134,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich \
-              --max-pages 5 --spotify-scraper-url http://localhost:3045
+              --max-pages 20 --spotify-scraper-url http://localhost:3045
 
       - name: Upload CSV as a backup artifact
         uses: actions/upload-artifact@v4
