@@ -20,11 +20,10 @@
 #   (a Puppeteer-based scraper -- Spotify has no official API for this number)
 #   as a background process during the job, and points urort_scraper.py at it.
 #   NOTE: this scrapes Spotify's own web pages rather than using an official
-#   API. Worth knowing before relying on it long-term. If the "Wait for
-#   Spotify scraper to be ready" step below fails, the scraper's actual
-#   default port may differ from the 3000 assumed here -- check
+#   API. Worth knowing before relying on it long-term. Confirmed via CI
+#   logs that this app listens on port 3045 (hardcoded, ignores the PORT
+#   env var) -- if a future version of the repo changes that, check
 #   https://github.com/crispyaus/spotify-scraper-api/blob/main/index.js
-#   for the real port and adjust the PORT env var / curl check accordingly.
 
 name: Weekly Urørt scrape
 
@@ -61,13 +60,14 @@ jobs:
           npm install
           # Puppeteer needs a real Chrome binary in CI -- ensure one is present.
           npx puppeteer browsers install chrome || true
-          PORT=3000 nohup node index.js > ../spotify-scraper.log 2>&1 &
+          # Confirmed via CI logs: this app listens on 3045 regardless of PORT env var.
+          nohup node index.js > ../spotify-scraper.log 2>&1 &
           echo "Started spotify-scraper-api in the background (PID $!)"
 
       - name: Wait for Spotify scraper to be ready
         run: |
           for i in $(seq 1 30); do
-            if curl -sf "http://localhost:3000/" > /dev/null; then
+            if curl -sf "http://localhost:3045/" > /dev/null; then
               echo "Spotify scraper is up."
               exit 0
             fi
@@ -85,7 +85,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich \
-              --max-pages 20 --spotify-scraper-url http://localhost:3000
+              --max-pages 20 --spotify-scraper-url http://localhost:3045
 
       - name: Upload CSV as a backup artifact
         uses: actions/upload-artifact@v4
