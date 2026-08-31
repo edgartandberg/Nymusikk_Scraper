@@ -14,6 +14,16 @@
 #   5. Commit and push. It'll run automatically on the schedule below,
 #      and you can also trigger it manually any time from the repo's
 #      "Actions" tab ("Run workflow" button) to test it.
+#
+# MONTHLY LISTENERS (self-hosted spotify-scraper-api):
+#   This workflow also self-hosts https://github.com/crispyaus/spotify-scraper-api
+#   (a Puppeteer-based scraper -- Spotify has no official API for this number)
+#   as a background process during the job, and points urort_scraper.py at it.
+#   NOTE: this scrapes Spotify's own web pages rather than using an official
+#   API. Worth knowing before relying on it long-term. Confirmed via CI
+#   logs that this app listens on port 3045 (hardcoded, ignores the PORT
+#   env var) -- if a future version of the repo changes that, check
+#   https://github.com/crispyaus/spotify-scraper-api/blob/main/index.js
 
 name: Weekly Urørt scrape
 
@@ -35,16 +45,96 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: pip install requests beautifulsoup4 gspread google-auth
 
-      - name: Run scraper
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Clone and start self-hosted Spotify scraper
+        run: |
+          git clone https://github.com/crispyaus/spotify-scraper-api.git spotify-scraper-api
+          cd spotify-scraper-api
+          npm install
+          # (Puppeteer's default npm install bundles its own Chromium automatically --
+          # confirmed via CI logs that the server starts fine without an explicit
+          # browser-install step, so that step has been dropped.)
+
+          # PATCH: the upstream puppeteer.js targets a Spotify-generated CSS class
+          # name (".Ydwa1P5GkCggtLlSvphs") that Spotify regenerates on every frontend
+          # deploy -- confirmed via CI logs that this selector now matches nothing,
+          # causing every request to crash internally and silently return {}.
+          # Fix: search the page's visible text for the "<number> monthly listeners"
+          # pattern instead of a specific CSS class, and pin the browser to English
+          # so the wording doesn't shift depending on the CI runner's geolocated IP.
+          cat > puppeteer.js << 'PUPPETEER_PATCH_EOF'
+          const puppeteer = require('puppeteer')
+          async function getMonthlyListeners(UUID) {
+          	try {
+          		const URL = 'https://open.spotify.com/artist/'+UUID
+          		const browser = await puppeteer.launch({
+          		   headless: true,
+             		   args: ['--no-sandbox']
+          		});
+          		const page = await browser.newPage()
+          		await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' })
+          		await page.goto(URL, {
+                      waitUntil: "networkidle0",
+                  })
+                  // Search visible text for "<number> monthly listeners" instead of a
+                  // hashed CSS class, which Spotify regenerates on every deploy.
+                  const bodyText = await page.evaluate(() => document.body.innerText)
+                  const match = bodyText.match(/([\d.,\s]+)\s*monthly listeners/i)
+                  let amount = null
+                  if (match) {
+                      amount = parseInt(match[1].replace(/\D/g, ''), 10)
+                  }
+                  await browser.close()
+                  return amount
+          	} catch (error) {
+          		console.error(error)
+          		return error;
+          	}
+          }
+          module.exports = {
+          	getMonthlyListeners
+          }
+          PUPPETEER_PATCH_EOF
+
+          echo "===== patched puppeteer.js ====="
+          cat puppeteer.js
+          echo "===== end of patched source ====="
+          # Confirmed via CI logs: this app listens on 3045 regardless of PORT env var.
+          nohup node index.js > ../spotify-scraper.log 2>&1 &
+          echo "Started spotify-scraper-api in the background (PID $!)"
+
+      - name: Wait for Spotify scraper to be ready
+        run: |
+          for i in $(seq 1 30); do
+            # No -f here: this app apparently has no handler for the bare "/" path,
+            # so a 404 is actually a sign the server IS up and responding -- we only
+            # care that curl could connect at all, not that "/" returns success.
+            if curl -s -o /dev/null "http://localhost:3045/"; then
+              echo "Spotify scraper is up."
+              exit 0
+            fi
+            echo "Waiting for Spotify scraper to start... ($i/30)"
+            sleep 2
+          done
+          echo "Spotify scraper did not come up in time. Its logs:"
+          cat spotify-scraper.log
+          exit 1
+
+      - name: Run urort scraper
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
           PYTHONUNBUFFERED: "1"
         run: |
-          python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich --max-pages 20
+          python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich \
+              --max-pages 5 --spotify-scraper-url http://localhost:3045
 
       - name: Upload CSV as a backup artifact
         uses: actions/upload-artifact@v4
@@ -52,3 +142,20 @@ jobs:
           name: urort-csv
           path: urort_latest.csv
           retention-days: 90
+
+      - name: Upload Spotify response debug log (if any responses were unrecognized)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotify-response-debug
+          path: spotify_debug.jsonl
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload Spotify scraper logs (for debugging)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotify-scraper-log
+          path: spotify-scraper.log
+          retention-days: 7
