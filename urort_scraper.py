@@ -228,14 +228,27 @@ def get_monthly_listeners(spotify_artist_id: str, spotify_scraper_url: str) -> O
         resp = requests.get(url, timeout=30)
         resp.raise_for_status()
         data = resp.json()
-        # Exact response shape isn't confirmed from the README alone --
-        # try a couple of plausible keys before giving up.
-        for key in ("monthly_listeners", "monthlyListeners", "listeners", "value"):
-            if key in data:
-                return int(data[key])
-        print(f"  [warn] Unexpected response shape for {spotify_artist_id}: {data}")
+
+        # Exact response shape isn't confirmed from the README alone -- try
+        # a couple of plausible flat keys, then look one level deeper if a
+        # matched key turns out to hold a nested object instead of a number.
+        candidates = [data] if isinstance(data, dict) else []
+        for level in range(2):  # top level, then one level of nesting
+            for container in list(candidates):
+                for key in ("monthly_listeners", "monthlyListeners", "listeners", "value", "count", "amount"):
+                    if key in container:
+                        val = container[key]
+                        if isinstance(val, (int, float, str)):
+                            try:
+                                return int(val)
+                            except (TypeError, ValueError):
+                                pass
+                        elif isinstance(val, dict):
+                            candidates.append(val)
+
+        print(f"  [warn] Unrecognized response shape for {spotify_artist_id}, raw JSON: {data}")
         return None
-    except (requests.RequestException, ValueError, KeyError) as e:
+    except (requests.RequestException, ValueError, KeyError, TypeError) as e:
         print(f"  [warn] Could not get monthly listeners for {spotify_artist_id}: {e}")
         return None
 
