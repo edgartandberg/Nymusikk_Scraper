@@ -264,24 +264,35 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
                  max_pages: int = MAX_PAGES_DEFAULT):
     print(f"Scraping urort.p3.no for tracks submitted in {target_year}...")
     rows = []
-    page = 1
+    seen_track_ids = set()  # safety net against duplicate/overlapping pages, regardless of pagination quirks
+    offset = 1  # the URL's second path segment appears to be a raw item offset, not a page number --
+                # incrementing it by PAGE_SIZE each loop (not by 1) is what actually advances a full page
+    page_num = 0  # just for human-readable logging
     consecutive_old = 0
     done = False
 
     while not done:
-        if page > max_pages:
+        page_num += 1
+        if page_num > max_pages:
             print(f"  Hit the hard safety cap of {max_pages} pages without reaching the stop condition -- "
                   f"something may be wrong (e.g. Last-Modified isn't coming back), or this is just a "
                   f"small test run. Stopping.")
             break
 
-        tracks = fetch_tracklist_page(page)
+        tracks = fetch_tracklist_page(offset)
         if not tracks:
             print("Reached the end of the track list.")
             break
 
+        new_tracks_this_page = 0
         for t in tracks:
             track_id = int(t["track_id"]) if t["track_id"] else None
+
+            if track_id is not None and track_id in seen_track_ids:
+                continue  # already processed this one on a previous (overlapping) page
+            if track_id is not None:
+                seen_track_ids.add(track_id)
+            new_tracks_this_page += 1
 
             if id_cutoff is not None:
                 # Fast path: skip HEAD requests entirely, just use ID.
@@ -320,8 +331,12 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
                     break
             # last_modified.year > target_year shouldn't happen given "newest first" order
 
-        print(f"  page {page}: {len(rows)} matching tracks so far")
-        page += 1
+        if new_tracks_this_page == 0 and not done:
+            print(f"  [warn] page at offset {offset} returned zero NEW tracks (all duplicates of earlier "
+                  f"pages) -- the offset step may still be too small. Consider increasing PAGE_SIZE.")
+
+        print(f"  page {page_num} (offset {offset}): {len(rows)} matching tracks so far")
+        offset += PAGE_SIZE
         time.sleep(SLEEP_BETWEEN_PAGES)
 
     if enrich:
