@@ -11,6 +11,7 @@
 #      "New repository secret", and add each of these:
 #        GOOGLE_SERVICE_ACCOUNT_JSON   (paste the entire downloaded JSON key file content)
 #        GSHEET_ID                    (the ID from your Google Sheet's URL)
+#        YOUTUBE_API_KEY              (optional -- see YOUTUBE section below)
 #   5. Commit and push. It'll run automatically on the schedule below,
 #      and you can also trigger it manually any time from the repo's
 #      "Actions" tab ("Run workflow" button) to test it.
@@ -131,10 +132,11 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GSHEET_ID: ${{ secrets.GSHEET_ID }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: |
           python -u urort_scraper.py --year $(date +%Y) --out urort_latest.csv --enrich \
-              --max-pages 20 --spotify-scraper-url http://localhost:3045
+              --max-pages 5 --spotify-scraper-url http://localhost:3045
 
       - name: Upload CSV as a backup artifact
         uses: actions/upload-artifact@v4
