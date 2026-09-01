@@ -478,6 +478,24 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
     so each artist is only ever searched for once, ever -- subsequent
     runs reuse the cached channel ID and only pay the cheap stats-lookup
     cost."""
+    # Sanity-check the key actually arrived intact -- a missing/empty/malformed
+    # key (e.g. from a GitHub secret typo or a stray pasted newline) causes
+    # every request to fail identically, which otherwise looks confusingly
+    # like a quota or billing problem. Never print the key itself, just
+    # whether it looks present and roughly how long it is.
+    if not youtube_api_key or not youtube_api_key.strip():
+        print("  [error] YouTube API key is missing or empty -- check the YOUTUBE_API_KEY secret "
+              "is set with the exact right name and no stray whitespace. Skipping YouTube enrichment.")
+        for r in rows:
+            r["youtube_channel_url"] = None
+            r["youtube_subscribers"] = None
+        return
+    if youtube_api_key != youtube_api_key.strip():
+        print("  [warn] YouTube API key has leading/trailing whitespace (likely from copy-paste) -- "
+              "stripping it automatically, but you should fix the stored secret too.")
+        youtube_api_key = youtube_api_key.strip()
+    print(f"  [info] YouTube API key looks present ({len(youtube_api_key)} characters).")
+
     cache = load_youtube_channel_cache(sheet_id, service_account_json)
     unique_artists = sorted({r["artist"] for r in rows})
     print(f"\nLooking up YouTube channels for {len(unique_artists)} unique artists "
