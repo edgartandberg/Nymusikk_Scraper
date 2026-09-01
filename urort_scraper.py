@@ -556,10 +556,10 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
         except Exception as e:
             print(f"  [warn] Could not save YoutubeChannelCache: {e}")
 
-    YOUTUBE_REVIEW_THRESHOLD = 20000  # an unsigned/emerging urort artist having more subs than this
-                                       # is unusual enough to be worth a manual sanity-check --
-                                       # name-collision false matches ("Henning", "Post Office") are
-                                       # the most common cause when this fires
+    YOUTUBE_REVIEW_THRESHOLD = 1000  # an unsigned/emerging urort artist having more subs than this
+                                      # is unusual enough to be worth a manual sanity-check --
+                                      # name-collision false matches ("Henning", "Post Office") are
+                                      # the most common cause when this fires
     channel_ids = sorted({v["channel_id"] for v in cache.values() if v.get("channel_id")})
     subs_by_channel_id = get_youtube_stats(channel_ids, youtube_api_key) if channel_ids else {}
 
