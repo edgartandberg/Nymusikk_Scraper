@@ -374,19 +374,31 @@ class YouTubeAPIError(Exception):
     pass
 
 
-def search_youtube_channel(artist_name: str, api_key: str) -> Optional[dict]:
+def _normalize_for_match(s: str) -> str:
+    """Lowercase and strip everything but letters/digits, for loose name comparison."""
+    return re.sub(r"[^a-z0-9æøåäöü]", "", s.lower())
+
+
+def search_youtube_channel(artist_name: str, api_key: str, maxResults: int = 5) -> Optional[dict]:
     """Search YouTube for a channel matching the artist name. Costs 100
     quota units per call -- callers should cache results to avoid
     repeating this for the same artist across runs. Raises YouTubeAPIError
     on an API-level failure (as opposed to a legitimate 'no channel
-    found', which returns None)."""
+    found', which returns None).
+
+    Generic/common artist names (e.g. "Henning", "Post Office", "Kris
+    Kringle") can easily match a large, completely unrelated channel that
+    happens to share the name -- a plain "take the first result" approach
+    got this wrong in testing. To reduce that risk, we look at the top
+    few results and only accept one whose channel title closely resembles
+    the artist name (not just "relevant" by YouTube's fuzzy ranking)."""
     resp = requests.get(
         "https://www.googleapis.com/youtube/v3/search",
         params={
             "part": "snippet",
             "q": artist_name,
             "type": "channel",
-            "maxResults": 1,
+            "maxResults": maxResults,
             "key": api_key,
         },
         timeout=15,
@@ -399,8 +411,21 @@ def search_youtube_channel(artist_name: str, api_key: str) -> Optional[dict]:
     items = resp.json().get("items", [])
     if not items:
         return None
-    channel_id = items[0]["snippet"]["channelId"]
-    return {"channel_id": channel_id, "channel_url": f"https://www.youtube.com/channel/{channel_id}"}
+
+    target = _normalize_for_match(artist_name)
+    for item in items:
+        title = item["snippet"]["channelTitle"]
+        norm_title = _normalize_for_match(title)
+        # Accept only a close match: the artist name and channel title contain
+        # each other after normalization. This rejects "relevant but
+        # unrelated" results (a big channel that merely mentions the
+        # artist's name) while still allowing minor formatting differences
+        # ("Silje Steine" vs "Silje Steine Music").
+        if target and norm_title and (target in norm_title or norm_title in target):
+            channel_id = item["snippet"]["channelId"]
+            return {"channel_id": channel_id, "channel_url": f"https://www.youtube.com/channel/{channel_id}",
+                    "matched_title": title}
+    return None
 
 
 def get_youtube_stats(channel_ids: list[str], api_key: str) -> dict:
@@ -523,7 +548,7 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
                     aborted = True
                     break
             new_lookups += 1
-            time.sleep(0.3)
+            time.sleep(0.7)  # stay comfortably under YouTube's 100 searches/minute quota
 
     if new_lookups and sheet_id and service_account_json:
         try:
@@ -531,6 +556,10 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
         except Exception as e:
             print(f"  [warn] Could not save YoutubeChannelCache: {e}")
 
+    YOUTUBE_REVIEW_THRESHOLD = 20000  # an unsigned/emerging urort artist having more subs than this
+                                       # is unusual enough to be worth a manual sanity-check --
+                                       # name-collision false matches ("Henning", "Post Office") are
+                                       # the most common cause when this fires
     channel_ids = sorted({v["channel_id"] for v in cache.values() if v.get("channel_id")})
     subs_by_channel_id = get_youtube_stats(channel_ids, youtube_api_key) if channel_ids else {}
 
@@ -538,7 +567,9 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
         info = cache.get(r["artist"], {})
         r["youtube_channel_url"] = info.get("channel_url")
         channel_id = info.get("channel_id")
-        r["youtube_subscribers"] = subs_by_channel_id.get(channel_id) if channel_id else None
+        subs = subs_by_channel_id.get(channel_id) if channel_id else None
+        r["youtube_subscribers"] = subs
+        r["youtube_flagged_for_review"] = "YES" if (subs is not None and subs >= YOUTUBE_REVIEW_THRESHOLD) else ""
 
 
 def load_listener_history(sheet_id: str, service_account_json: str) -> dict:
@@ -758,7 +789,7 @@ def scrape_year(target_year: int, out_path: str, id_cutoff: Optional[int] = None
         if spotify_scraper_url:
             fieldnames += ["spotify_url", "spotify_monthly_listeners", "spotify_listeners_change"]
         if youtube_api_key:
-            fieldnames += ["youtube_channel_url", "youtube_subscribers"]
+            fieldnames += ["youtube_channel_url", "youtube_subscribers", "youtube_flagged_for_review"]
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
