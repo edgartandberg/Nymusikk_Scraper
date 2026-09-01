@@ -367,31 +367,40 @@ def enrich_with_socials(rows: list[dict], spotify_scraper_url: Optional[str] = N
             r["spotify_monthly_listeners"] = listeners_by_spotify_id.get(spotify_id) if spotify_id else None
 
 
+class YouTubeAPIError(Exception):
+    """Raised when a YouTube API call fails at the HTTP/API level (bad key,
+    quota, billing, etc.) -- distinct from a normal 'no channel found'
+    result, so callers can fail fast on the former but not the latter."""
+    pass
+
+
 def search_youtube_channel(artist_name: str, api_key: str) -> Optional[dict]:
     """Search YouTube for a channel matching the artist name. Costs 100
     quota units per call -- callers should cache results to avoid
-    repeating this for the same artist across runs."""
-    try:
-        resp = requests.get(
-            "https://www.googleapis.com/youtube/v3/search",
-            params={
-                "part": "snippet",
-                "q": artist_name,
-                "type": "channel",
-                "maxResults": 1,
-                "key": api_key,
-            },
-            timeout=15,
-        )
-        resp.raise_for_status()
-        items = resp.json().get("items", [])
-        if not items:
-            return None
-        channel_id = items[0]["snippet"]["channelId"]
-        return {"channel_id": channel_id, "channel_url": f"https://www.youtube.com/channel/{channel_id}"}
-    except (requests.RequestException, ValueError, KeyError, IndexError) as e:
-        print(f"  [warn] YouTube search failed for '{artist_name}': {e}")
+    repeating this for the same artist across runs. Raises YouTubeAPIError
+    on an API-level failure (as opposed to a legitimate 'no channel
+    found', which returns None)."""
+    resp = requests.get(
+        "https://www.googleapis.com/youtube/v3/search",
+        params={
+            "part": "snippet",
+            "q": artist_name,
+            "type": "channel",
+            "maxResults": 1,
+            "key": api_key,
+        },
+        timeout=15,
+    )
+    if not resp.ok:
+        # Surface the real error body (reason/message), not just the generic
+        # HTTP status -- "429" alone doesn't say whether this is quota,
+        # billing, or a misconfigured key.
+        raise YouTubeAPIError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+    items = resp.json().get("items", [])
+    if not items:
         return None
+    channel_id = items[0]["snippet"]["channelId"]
+    return {"channel_id": channel_id, "channel_url": f"https://www.youtube.com/channel/{channel_id}"}
 
 
 def get_youtube_stats(channel_ids: list[str], api_key: str) -> dict:
@@ -475,10 +484,26 @@ def enrich_with_youtube(rows: list[dict], youtube_api_key: str, sheet_id: Option
           f"({sum(1 for a in unique_artists if a in cache)} already cached)...")
 
     new_lookups = 0
+    consecutive_api_errors = 0
+    MAX_CONSECUTIVE_API_ERRORS = 3
+    aborted = False
     for artist in unique_artists:
         if artist not in cache:
-            result = search_youtube_channel(artist, youtube_api_key)
-            cache[artist] = result if result else {"channel_id": None, "channel_url": None}
+            try:
+                result = search_youtube_channel(artist, youtube_api_key)
+                cache[artist] = result if result else {"channel_id": None, "channel_url": None}
+                consecutive_api_errors = 0
+            except YouTubeAPIError as e:
+                print(f"  [warn] YouTube API error for '{artist}': {e}")
+                consecutive_api_errors += 1
+                if consecutive_api_errors >= MAX_CONSECUTIVE_API_ERRORS:
+                    print(f"  [error] {MAX_CONSECUTIVE_API_ERRORS} consecutive YouTube API errors -- "
+                          f"something is fundamentally wrong (bad key, no billing account linked, "
+                          f"quota exhausted, etc). Aborting YouTube enrichment for the rest of this run "
+                          f"rather than burning through the remaining {len(unique_artists) - unique_artists.index(artist) - 1} "
+                          f"artists uselessly. Check the error above, fix it, and re-run.")
+                    aborted = True
+                    break
             new_lookups += 1
             time.sleep(0.3)
 
@@ -577,7 +602,8 @@ def append_submission_count(track_count: int, sheet_id: str, service_account_jso
     print(f"Appended today's submission count ({track_count}) to SubmissionCounts")
 
 
-
+def write_to_google_sheet(rows: list[dict], fieldnames: list[str], sheet_id: str, worksheet_name: str,
+                           service_account_json: str):
     """Overwrites the given worksheet with the current rows. Requires the
     `gspread` and `google-auth` packages, and a service account JSON key
     (see the module docstring for setup steps)."""
